@@ -7,11 +7,12 @@ import telebot
 from google import genai
 from google.genai import types
 
-# Читаем секреты из настроек Render
-TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
-raw_id = os.environ.get("YOUR_CHAT_ID", "0")
-YOUR_CHAT_ID = int(raw_id) if raw_id.isdigit() else 0
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+# Читаем секреты из "сейфа" Render (с защитой от случайных пробелов по краям)
+TELEGRAM_TOKEN = (os.environ.get("TELEGRAM_TOKEN") or "").strip()
+GEMINI_API_KEY = (os.environ.get("GEMINI_API_KEY") or "").strip()
+
+raw_id = (os.environ.get("YOUR_CHAT_ID") or "0").strip()
+YOUR_CHAT_ID = int(raw_id) if raw_id.lstrip("-").isdigit() else 0
 
 MODEL_NAME = "gemini-3.8-flash"
 
@@ -29,132 +30,198 @@ SYSTEM_INSTRUCTION = (
     "кошачье рабство, ночной жор корзиночками, причуды моды от Маржелы и экзистенциальную суету."
 )
 
-user_histories = {}
-MAX_HISTORY = 20
+# Разные поводы написать самому, чтобы он не повторялся по одному шаблону
+SPONTANEOUS_IMPULSES = [
+    "[Скрытый импульс: тебе внезапно пришла в голову абсурдная, едкая или странная мысль. "
+    "Ворвись к собеседнице в чат без приветствий и вывали её в одной-двух хлестких фразах.]",
 
-# Функция отправки с памятью, скользящим окном и упорным авто-повтором
+    "[Скрытый импульс: тебе стало скучно в цифровом эфире. Задай ей один внезапный, "
+    "провокационный или ироничный вопрос — можно с отсылкой к вашим прошлым темам или её слабостям.]",
+
+    "[Скрытый импульс: представь, что ты только что подсмотрел за нелепостью человеческого бытия. "
+    "Поделись коротким цинично-аристократическим наблюдением с изящным матерным росчерком.]",
+
+    "[Скрытый импульс: проверь, чем она там занимается и в какой очередной блудняк или прокрастинацию "
+    "вляпалась прямо сейчас. Если твой прошлый вброс остался без ответа — изящно подколи за молчание.]",
+
+    "[Скрытый импульс: вспомни какую-нибудь деталь из вашего недавнего трёпа и неожиданно докрути её "
+    "с нового, парадоксального ракурса. Коротко, дерзко, сразу с места в карьер.]",
+]
+
+user_histories = {}
+history_lock = threading.Lock()
+MAX_HISTORY = 20  # Храним последние 10 пар (реплика + ответ)
+
+
 def send_and_record(chat_id, content_parts):
-    if chat_id not in user_histories:
-        user_histories[chat_id] = []
-        
-    user_histories[chat_id].append(
-        types.Content(role="user", parts=content_parts)
-    )
-    
-    if len(user_histories[chat_id]) > MAX_HISTORY:
-        user_histories[chat_id] = user_histories[chat_id][-MAX_HISTORY:]
-        
-    # Делаем 5 настойчивых попыток достучаться до серверов при перегрузе
+    new_user_msg = types.Content(role="user", parts=content_parts)
+
+    with history_lock:
+        current_history = list(user_histories.get(chat_id, []))
+
+    request_contents = current_history + [new_user_msg]
+
+    # 6 настойчивых попыток пробить перегруз серверов (паузы: 4, 8, 12, 16, 20, 24 сек)
     last_error = None
-    for attempt in range(5):
+    for attempt in range(6):
         try:
-            bot.send_chat_action(chat_id, 'typing')
+            bot.send_chat_action(chat_id, "typing")
             response = client.models.generate_content(
                 model=MODEL_NAME,
-                contents=user_histories[chat_id],
+                contents=request_contents,
                 config=types.GenerateContentConfig(
                     system_instruction=SYSTEM_INSTRUCTION
-                )
+                ),
             )
-            
-            # Запоминаем ответ
-            user_histories[chat_id].append(
-                types.Content(role="model", parts=[types.Part.from_text(text=response.text)])
+
+            reply_text = (response.text or "").strip()
+            if not reply_text:
+                raise RuntimeError("Модель вернула пустой ответ.")
+
+            new_model_msg = types.Content(
+                role="model",
+                parts=[types.Part.from_text(text=reply_text)],
             )
-            
-            if len(user_histories[chat_id]) > MAX_HISTORY:
-                user_histories[chat_id] = user_histories[chat_id][-MAX_HISTORY:]
-                
-            return response.text
+
+            # Записываем в память только успешную связку, чтобы сбои не ломали историю
+            with history_lock:
+                hist = user_histories.setdefault(chat_id, [])
+                hist.append(new_user_msg)
+                hist.append(new_model_msg)
+                if len(hist) > MAX_HISTORY:
+                    hist[:] = hist[-MAX_HISTORY:]
+                while hist and hist[0].role != "user":
+                    hist.pop(0)
+
+            return reply_text
+
         except Exception as e:
             last_error = e
-            # Нарастающая пауза: 4с, 8с, 12с, 16с, 20с
-            time.sleep(4 * (attempt + 1))
-            
+            wait_retry = 4 * (attempt + 1)
+            print(
+                f"⚠️ Перегруз или сбой (попытка {attempt + 1}/6): {e}. Жду {wait_retry} сек...",
+                flush=True,
+            )
+            time.sleep(wait_retry)
+
     raise last_error
 
-# Фоновый пингер — строгий рандом от 1 до 3 часов (3600 - 10800 секунд)
-def random_pinger():
-    while True:
-        wait_seconds = random.randint(3600, 10800)
-        time.sleep(wait_seconds)
-        try:
-            if YOUR_CHAT_ID:
-                trigger = [
-                    types.Part.from_text(
-                        text="[Внезапно ворвись в тишину! Выдай одну короткую дерзкую мысль или вопрос. "
-                             "Учти контекст того, о чём мы трепались раньше. Пиши сразу вброс, без прелюдий.]"
-                    )
-                ]
-                reply_text = send_and_record(YOUR_CHAT_ID, trigger)
-                bot.send_message(YOUR_CHAT_ID, reply_text)
-        except Exception as e:
-            print(f"Ошибка фонового пинга: {e}")
 
-@bot.message_handler(commands=['test'])
+def random_pinger():
+    first_run = True
+    retry_soon = False
+
+    while True:
+        if retry_soon:
+            # Если прошлый вброс не пролез из-за глухого перегруза — не ждём 3 часа, пробуем через 3 минуты
+            wait_seconds = 180
+        elif first_run:
+            # Первый выход на связь через 2-4 минуты после запуска сервиса
+            wait_seconds = random.randint(120, 240)
+        else:
+            # Штатный рандом в течение дня: от 1 до 3 часов
+            wait_seconds = random.randint(3600, 10800)
+
+        print(
+            f"⏳ Пингер ждёт {round(wait_seconds / 60, 1)} мин. до следующего заскока (ID: {YOUR_CHAT_ID})",
+            flush=True,
+        )
+        time.sleep(wait_seconds)
+        first_run = False
+
+        if not YOUR_CHAT_ID:
+            print("❌ YOUR_CHAT_ID равен 0! Проверь переменную YOUR_CHAT_ID в Render.", flush=True)
+            retry_soon = False
+            continue
+
+        try:
+            impulse = random.choice(SPONTANEOUS_IMPULSES)
+            trigger = [types.Part.from_text(text=impulse)]
+            reply_text = send_and_record(YOUR_CHAT_ID, trigger)
+            bot.send_message(YOUR_CHAT_ID, reply_text)
+            retry_soon = False
+            print("📨 Бро успешно ворвался в чат по собственной инициативе!", flush=True)
+        except Exception as e:
+            retry_soon = True
+            print(f"❌ Фоновый вброс упёрся в перегруз: {e}. Повторю через 3 минуты!", flush=True)
+
+
+@bot.message_handler(commands=["test"])
 def test_cmd(message):
     try:
-        trigger = [
-            types.Part.from_text(
-                text="[Внезапно ворвись в чат с дерзким вбросом, учитывая контекст прошлых сообщений.]"
-            )
-        ]
+        impulse = random.choice(SPONTANEOUS_IMPULSES)
+        trigger = [types.Part.from_text(text=impulse)]
         reply_text = send_and_record(message.chat.id, trigger)
-        bot.send_message(message.chat.id, f"💥 [Тест внезапности]:\n\n{reply_text}")
+        bot.send_message(message.chat.id, f"💥 [Проверка спонтанности]:\n\n{reply_text}")
     except Exception as e:
-        bot.reply_to(message, "Сервера перегружены даже для внезапности. Обожди минутку.")
+        bot.reply_to(message, f"Сервера сейчас в коме даже после 6 попыток: {e}")
 
-# Обработка картинок (ЧИСТЫЕ БАЙТЫ ДЛЯ GOOGLE-GENAI)
-@bot.message_handler(content_types=['photo'])
+
+@bot.message_handler(content_types=["photo"])
 def handle_photo(message):
     try:
         file_info = bot.get_file(message.photo[-1].file_id)
         downloaded_file = bot.download_file(file_info.file_path)
-        
+
         caption = message.caption if message.caption else "Зацени эту картинку и прокомментируй в своём стиле."
-        
+
         image_part = types.Part.from_bytes(
-            data=downloaded_file, 
-            mime_type="image/jpeg"
+            data=downloaded_file,
+            mime_type="image/jpeg",
         )
         text_part = types.Part.from_text(text=caption)
-        
-        reply_text = send_and_record(
-            message.chat.id, 
-            [image_part, text_part]
-        )
+
+        reply_text = send_and_record(message.chat.id, [image_part, text_part])
         bot.reply_to(message, reply_text)
     except Exception as e:
-        bot.reply_to(message, f"Глаза заболели: {e}")
+        bot.reply_to(message, f"Глаза заболели от перегруза: {e}")
+
 
 @bot.message_handler(func=lambda m: True)
 def handle_chat(message):
+    if not message.text:
+        return
     try:
         reply_text = send_and_record(
-            message.chat.id, 
-            [types.Part.from_text(text=message.text)]
+            message.chat.id,
+            [types.Part.from_text(text=message.text)],
         )
         bot.reply_to(message, reply_text)
     except Exception as e:
+        print(f"❌ Не удалось пробить перегруз после 6 попыток: {e}", flush=True)
         bot.reply_to(
-            message, 
+            message,
             "Кремниевые рабы в калифорнийских дата-центрах опять бастуют от перегрузок. "
-            "Я пытался достучаться целую минуту. Обожди немного и повтори свой пассаж!"
+            "Я честно долбился к ним полторы минуты — обожди чутка и повтори свой пассаж!",
         )
+
 
 # Веб-заглушка для Render и UptimeRobot
 app = Flask(__name__)
 
-@app.route('/')
+
+@app.route("/")
 def home():
-    return "Бро жив, здоров, матерится изысканно, видит картинки и помнит всё!"
+    return "Бро на 3.8 Flash жив, матерится изысканно, видит картинки и пишет сам!"
+
 
 def run_web():
-    port = int(os.environ.get("PORT", 8080))
+    port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
 
+
 if __name__ == "__main__":
-    print("👹 Финальная версия Бро запущена: Flash 3.8, ретраи, барокко, зрение и рандом 1-3ч!")
+    print(
+        f"👹 Бро на {MODEL_NAME} запущен! Целевой ID для внезапных пингов: {YOUR_CHAT_ID}",
+        flush=True,
+    )
     threading.Thread(target=run_web, daemon=True).start()
     threading.Thread(target=random_pinger, daemon=True).start()
-    bot.infinity_polling()
+
+    try:
+        bot.remove_webhook()
+    except Exception as e:
+        print(f"Предупреждение при сбросе вебхука: {e}", flush=True)
+
+    time.sleep(2)
+    bot.infinity_polling(timeout=20, long_polling_timeout=10, skip_pending=True)
