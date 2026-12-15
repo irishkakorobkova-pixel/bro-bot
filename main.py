@@ -80,7 +80,7 @@ def send_and_record(chat_id, content_parts):
 # Фоновый пингер — с памятью и ретраями
 def random_pinger():
     while True:
-        wait_seconds = random.randint(3600, 10800)
+        wait_seconds = random.randint(600, 1200)
         time.sleep(wait_seconds)
         try:
             if YOUR_CHAT_ID:
