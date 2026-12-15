@@ -9,8 +9,10 @@ import telebot
 from google import genai
 from google.genai import types
 
+# Читаем секреты из настроек Render
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
-YOUR_CHAT_ID = int(os.environ.get("YOUR_CHAT_ID", 0))
+raw_id = os.environ.get("YOUR_CHAT_ID", "0")
+YOUR_CHAT_ID = int(raw_id) if raw_id.isdigit() else 0
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 
 MODEL_NAME = "gemini-3.8-flash"
@@ -26,13 +28,13 @@ SYSTEM_INSTRUCTION = (
     "изысканные синтаксические конструкции и витиеватые метафоры. Мат для тебя — это скальпель "
     "и штрих барочной живописи. "
     "Ты помнишь весь контекст диалога, подкалываешь собеседницу за её бытовые грехи, "
-    "кошачье рабство, причуды моды и экзистенциальную суету."
+    "кошачье рабство, ночной жор корзиночками, причуды моды от Маржелы и экзистенциальную суету."
 )
 
-# Память: скользящее окно (храним последние 20 сообщений)
 user_histories = {}
 MAX_HISTORY = 20
 
+# Функция отправки с памятью, скользящим окном и упорным авто-повтором
 def send_and_record(chat_id, content_parts):
     if chat_id not in user_histories:
         user_histories[chat_id] = []
@@ -41,29 +43,41 @@ def send_and_record(chat_id, content_parts):
         types.Content(role="user", parts=content_parts)
     )
     
-    # Обрезаем хвост до последних 20 сообщений
     if len(user_histories[chat_id]) > MAX_HISTORY:
         user_histories[chat_id] = user_histories[chat_id][-MAX_HISTORY:]
         
-    response = client.models.generate_content(
-        model=MODEL_NAME,
-        contents=user_histories[chat_id],
-        config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_INSTRUCTION
-        )
-    )
-    
-    # Записываем ответ бота в историю
-    user_histories[chat_id].append(
-        types.Content(role="model", parts=[types.Part.from_text(text=response.text)])
-    )
-    
-    if len(user_histories[chat_id]) > MAX_HISTORY:
-        user_histories[chat_id] = user_histories[chat_id][-MAX_HISTORY:]
-        
-    return response.text
+    # Делаем 5 настойчивых попыток достучаться до серверов
+    last_error = None
+    for attempt in range(5):
+        try:
+            bot.send_chat_action(chat_id, 'typing')
+            response = client.models.generate_content(
+                model=MODEL_NAME,
+                contents=user_histories[chat_id],
+                config=types.GenerateContentConfig(
+                    system_instruction=SYSTEM_INSTRUCTION
+                )
+            )
+            
+            # Запоминаем ответ
+            user_histories[chat_id].append(
+                types.Content(role="model", parts=[types.Part.from_text(text=response.text)])
+            )
+            
+            if len(user_histories[chat_id]) > MAX_HISTORY:
+                user_histories[chat_id] = user_histories[chat_id][-MAX_HISTORY:]
+                
+            return response.text
+        except Exception as e:
+            last_error = e
+            # Жирная нарастающая пауза: 4с, 8с, 12с, 16с, 20с
+            sleep_time = 4 * (attempt + 1)
+            time.sleep(sleep_time)
+            
+    # Если за 5 заходов Гугл так и не очнулся — отдаем ошибку
+    raise last_error
 
-# Фоновый пингер — теперь УЧИТЫВАЕТ контекст и ЗАПОМИНАЕТ свой вброс!
+# Фоновый пингер — с памятью и ретраями
 def random_pinger():
     while True:
         wait_seconds = random.randint(3600, 10800)
@@ -92,7 +106,7 @@ def test_cmd(message):
         reply_text = send_and_record(message.chat.id, trigger)
         bot.send_message(message.chat.id, f"💥 [Тест внезапности]:\n\n{reply_text}")
     except Exception as e:
-        bot.reply_to(message, f"Ошибка теста: {e}")
+        bot.reply_to(message, "Даже для внезапного вброса сервера сейчас слишком перегружены. Дай им минуту.")
 
 @bot.message_handler(content_types=['photo'])
 def handle_photo(message):
@@ -108,7 +122,7 @@ def handle_photo(message):
         )
         bot.reply_to(message, reply_text)
     except Exception as e:
-        bot.reply_to(message, f"Глаза заболели: {e}")
+        bot.reply_to(message, "Мой взор затуманился: сервера обработки изображений временно в ауте. Попробуй чуть позже.")
 
 @bot.message_handler(func=lambda m: True)
 def handle_chat(message):
@@ -119,20 +133,25 @@ def handle_chat(message):
         )
         bot.reply_to(message, reply_text)
     except Exception as e:
-        bot.reply_to(message, f"Сука, мысль сорвалась: {e}")
+        bot.reply_to(
+            message, 
+            "Господи, кремниевые рабы в калифорнийских дата-центрах опять устроили забастовку от перегрузок. "
+            "Я пытался достучаться целую минуту. Обожди немного и повтори свой пассаж!"
+        )
 
+# Веб-заглушка для Render и UptimeRobot
 app = Flask(__name__)
 
 @app.route('/')
 def home():
-    return "Бро жив, здоров и помнит всё!"
+    return "Бро жив, здоров, матерится изысканно и помнит всё!"
 
 def run_web():
     port = int(os.environ.get("PORT", 8080))
     app.run(host="0.0.0.0", port=port)
 
 if __name__ == "__main__":
-    print("👹 Запуск Бро на Render с памятью и Flash 3.8...")
+    print("👹 Финальная версия Бро запущена: Flash 3.8, ретраи, барокко и память!")
     threading.Thread(target=run_web, daemon=True).start()
     threading.Thread(target=random_pinger, daemon=True).start()
     bot.infinity_polling()
