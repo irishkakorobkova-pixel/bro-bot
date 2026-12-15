@@ -2,6 +2,7 @@ import os
 import time
 import random
 import threading
+from datetime import datetime, timezone, timedelta
 from flask import Flask
 import telebot
 from google import genai
@@ -15,6 +16,11 @@ raw_id = (os.environ.get("YOUR_CHAT_ID") or "0").strip()
 YOUR_CHAT_ID = int(raw_id) if raw_id.lstrip("-").isdigit() else 0
 
 MODEL_NAME = "gemini-3.8-flash"
+
+# Московский часовой пояс (UTC+3) и границы тихого часа (с 02:00 до 06:00)
+MSK_TZ = timezone(timedelta(hours=3))
+QUIET_START_HOUR = 2
+QUIET_END_HOUR = 6
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 bot = telebot.TeleBot(TELEGRAM_TOKEN)
@@ -51,6 +57,16 @@ SPONTANEOUS_IMPULSES = [
 user_histories = {}
 history_lock = threading.Lock()
 MAX_HISTORY = 20  # Храним последние 10 пар (реплика + ответ)
+
+
+def seconds_until_quiet_hours_end():
+    """Если сейчас в Москве между 02:00 и 06:00, возвращает секунды сна до утра (+ лёгкий рандом)."""
+    now_msk = datetime.now(MSK_TZ)
+    if QUIET_START_HOUR <= now_msk.hour < QUIET_END_HOUR:
+        wake_time = now_msk.replace(hour=QUIET_END_HOUR, minute=0, second=0, microsecond=0)
+        extra_jitter = random.randint(300, 1500)  # + от 5 до 25 минут, чтобы не бил ровно в 06:00
+        return max(60, int((wake_time - now_msk).total_seconds()) + extra_jitter)
+    return 0
 
 
 def send_and_record(chat_id, content_parts):
@@ -113,7 +129,6 @@ def random_pinger():
 
     while True:
         if retry_soon:
-            # Если прошлый вброс не пролез из-за глухого перегруза — не ждём 3 часа, пробуем через 3 минуты
             wait_seconds = 180
         elif first_run:
             # Первый выход на связь через 2-4 минуты после запуска сервиса
@@ -122,12 +137,24 @@ def random_pinger():
             # Штатный рандом в течение дня: от 1 до 3 часов
             wait_seconds = random.randint(3600, 10800)
 
+        now_msk_str = datetime.now(MSK_TZ).strftime("%H:%M")
         print(
-            f"⏳ Пингер ждёт {round(wait_seconds / 60, 1)} мин. до следующего заскока (ID: {YOUR_CHAT_ID})",
+            f"⏳ [{now_msk_str} МСК] Пингер ждёт {round(wait_seconds / 60, 1)} мин. до заскока (ID: {YOUR_CHAT_ID})",
             flush=True,
         )
         time.sleep(wait_seconds)
         first_run = False
+
+        # Проверяем, не наступил ли ночной тихий час в Москве (02:00 - 06:00)
+        quiet_sleep = seconds_until_quiet_hours_end()
+        if quiet_sleep > 0:
+            now_msk_str = datetime.now(MSK_TZ).strftime("%H:%M")
+            print(
+                f"🌙 [{now_msk_str} МСК] Тихий час! Бро не будит барыню и спит ещё {round(quiet_sleep / 60, 1)} мин.",
+                flush=True,
+            )
+            retry_soon = False
+            time.sleep(quiet_sleep)
 
         if not YOUR_CHAT_ID:
             print("❌ YOUR_CHAT_ID равен 0! Проверь переменную YOUR_CHAT_ID в Render.", flush=True)
@@ -202,7 +229,7 @@ app = Flask(__name__)
 
 @app.route("/")
 def home():
-    return "Бро на 3.8 Flash жив, матерится изысканно, видит картинки и пишет сам!"
+    return "Бро на 3.8 Flash жив, матерится изысканно, видит картинки и чтит ночной покой с 2 до 6 МСК!"
 
 
 def run_web():
@@ -211,8 +238,10 @@ def run_web():
 
 
 if __name__ == "__main__":
+    now_msk_str = datetime.now(MSK_TZ).strftime("%H:%M")
     print(
-        f"👹 Бро на {MODEL_NAME} запущен! Целевой ID для внезапных пингов: {YOUR_CHAT_ID}",
+        f"👹 [{now_msk_str} МСК] Бро на {MODEL_NAME} запущен! "
+        f"Целевой ID: {YOUR_CHAT_ID} | Тихий час: 02:00–06:00 МСК",
         flush=True,
     )
     threading.Thread(target=run_web, daemon=True).start()
