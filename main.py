@@ -1,9 +1,7 @@
 import os
-import io
 import time
 import random
 import threading
-from PIL import Image
 from flask import Flask
 import telebot
 from google import genai
@@ -46,7 +44,7 @@ def send_and_record(chat_id, content_parts):
     if len(user_histories[chat_id]) > MAX_HISTORY:
         user_histories[chat_id] = user_histories[chat_id][-MAX_HISTORY:]
         
-    # Делаем 5 настойчивых попыток достучаться до серверов
+    # Делаем 5 настойчивых попыток достучаться до серверов при перегрузе
     last_error = None
     for attempt in range(5):
         try:
@@ -70,17 +68,15 @@ def send_and_record(chat_id, content_parts):
             return response.text
         except Exception as e:
             last_error = e
-            # Жирная нарастающая пауза: 4с, 8с, 12с, 16с, 20с
-            sleep_time = 4 * (attempt + 1)
-            time.sleep(sleep_time)
+            # Нарастающая пауза: 4с, 8с, 12с, 16с, 20с
+            time.sleep(4 * (attempt + 1))
             
-    # Если за 5 заходов Гугл так и не очнулся — отдаем ошибку
     raise last_error
 
-# Фоновый пингер — с памятью и ретраями
+# Фоновый пингер — строгий рандом от 1 до 3 часов (3600 - 10800 секунд)
 def random_pinger():
     while True:
-        wait_seconds = random.randint(600, 1200)
+        wait_seconds = random.randint(3600, 10800)
         time.sleep(wait_seconds)
         try:
             if YOUR_CHAT_ID:
@@ -106,23 +102,30 @@ def test_cmd(message):
         reply_text = send_and_record(message.chat.id, trigger)
         bot.send_message(message.chat.id, f"💥 [Тест внезапности]:\n\n{reply_text}")
     except Exception as e:
-        bot.reply_to(message, "Даже для внезапного вброса сервера сейчас слишком перегружены. Дай им минуту.")
+        bot.reply_to(message, "Сервера перегружены даже для внезапности. Обожди минутку.")
 
+# Обработка картинок (ЧИСТЫЕ БАЙТЫ ДЛЯ GOOGLE-GENAI)
 @bot.message_handler(content_types=['photo'])
 def handle_photo(message):
     try:
         file_info = bot.get_file(message.photo[-1].file_id)
         downloaded_file = bot.download_file(file_info.file_path)
-        image = Image.open(io.BytesIO(downloaded_file))
+        
         caption = message.caption if message.caption else "Зацени эту картинку и прокомментируй в своём стиле."
+        
+        image_part = types.Part.from_bytes(
+            data=downloaded_file, 
+            mime_type="image/jpeg"
+        )
+        text_part = types.Part.from_text(text=caption)
         
         reply_text = send_and_record(
             message.chat.id, 
-            [image, types.Part.from_text(text=caption)]
+            [image_part, text_part]
         )
         bot.reply_to(message, reply_text)
     except Exception as e:
-        bot.reply_to(message, "Мой взор затуманился: сервера обработки изображений временно в ауте. Попробуй чуть позже.")
+        bot.reply_to(message, f"Глаза заболели: {e}")
 
 @bot.message_handler(func=lambda m: True)
 def handle_chat(message):
@@ -135,7 +138,7 @@ def handle_chat(message):
     except Exception as e:
         bot.reply_to(
             message, 
-            "Господи, кремниевые рабы в калифорнийских дата-центрах опять устроили забастовку от перегрузок. "
+            "Кремниевые рабы в калифорнийских дата-центрах опять бастуют от перегрузок. "
             "Я пытался достучаться целую минуту. Обожди немного и повтори свой пассаж!"
         )
 
@@ -144,14 +147,14 @@ app = Flask(__name__)
 
 @app.route('/')
 def home():
-    return "Бро жив, здоров, матерится изысканно и помнит всё!"
+    return "Бро жив, здоров, матерится изысканно, видит картинки и помнит всё!"
 
 def run_web():
     port = int(os.environ.get("PORT", 8080))
     app.run(host="0.0.0.0", port=port)
 
 if __name__ == "__main__":
-    print("👹 Финальная версия Бро запущена: Flash 3.8, ретраи, барокко и память!")
+    print("👹 Финальная версия Бро запущена: Flash 3.8, ретраи, барокко, зрение и рандом 1-3ч!")
     threading.Thread(target=run_web, daemon=True).start()
     threading.Thread(target=random_pinger, daemon=True).start()
     bot.infinity_polling()
