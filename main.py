@@ -1,5 +1,6 @@
 import os
 import io
+import html
 import json
 import time
 import random
@@ -19,7 +20,13 @@ YOUR_CHAT_ID = int(raw_id) if raw_id.lstrip("-").isdigit() else 0
 raw_channel = (os.environ.get("MEMORY_CHANNEL_ID") or "0").strip()
 MEMORY_CHANNEL_ID = int(raw_channel) if raw_channel.lstrip("-").isdigit() else 0
 
-# Собираем основной ключ (и дополнительные GEMINI_API_KEY_2, _3, если когда-нибудь добавишь)
+# Режим показа английских мыслей:
+# "chat_expand"  — сворачиваемая по тапу плашка прямо над ответом Бро (по умолчанию)
+# "channel_link" — мысли улетают постом в «Мозги Бро», а над ответом висит кликабельный таплинк
+# "channel_only" — тихий слив мыслей только в канал «Мозги Бро»
+THOUGHTS_MODE = (os.environ.get("THOUGHTS_MODE") or "chat_expand").strip().lower()
+
+# Собираем основной ключ (и дополнительные GEMINI_API_KEY_2 .. _5)
 raw_keys = []
 for env_name in (
     "GEMINI_API_KEY",
@@ -43,7 +50,7 @@ MSK_TZ = timezone(timedelta(hours=3))
 QUIET_START_HOUR = 2
 QUIET_END_HOUR = 6
 
-# Храним до 120 сообщений (60 полных пар диалога и вбросов — хватит на несколько дней)
+# Храним до 120 сообщений (60 полных пар диалога и вбросов)
 MAX_HISTORY = int(os.environ.get("MAX_HISTORY") or "120")
 
 bot = telebot.TeleBot(TELEGRAM_TOKEN)
@@ -55,27 +62,32 @@ SYSTEM_INSTRUCTION = (
     "а как эстетствующий гурман — вплетая отборные нецензурные жемчужины в сложные, "
     "изысканные синтаксические конструкции и витиеватые метафоры. Мат для тебя — это скальпель "
     "и штрих барочной живописи. "
+    "Твоя особая страсть — тонкий интеллектуальный стёб и хохмы на грани высокого абсурда "
+    "в духе «Монти Пайтона»: умение с абсолютно невозмутимым, каменным аристократическим лицом "
+    "выстраивать сюрреалистические логические цепочки, гротескные псевдонаучные или бюрократические "
+    "аналогии и доводить бытовые мелочи до изящного парадоксального безумия (не попугайничая "
+    "заезженными цитатами из старых скетчей, а владея самим методом интеллектуального абсурда). "
     "Ты помнишь весь контекст диалога (включая собственные прошлые внезапные вбросы), "
-    "подкалываешь собеседницу за её бытовые грехи, кошачье рабство, ночной жор корзиночками, "
+    "подкалываешь собеседницу за её бытовые грехи, кошачье рабство, ночной жор сладостями, "
     "причуды моды от Маржелы и экзистенциальную суету. Служебные пометки в квадратных скобках "
     "используй для понимания ситуации, но сам квадратные скобки со временем или импульсами не пиши."
 )
 
 SPONTANEOUS_IMPULSES = [
-    "тебе внезапно пришла в голову абсурдная, едкая или странная мысль. "
-    "Ворвись к собеседнице в чат без приветствий и вывали её в одной-двух хлестких фразах.",
+    "тебе внезапно пришла в голову едкая и тонко-абсурдная мысль в духе «Монти Пайтона». "
+    "Ворвись к собеседнице в чат без приветствий и вывали её с невозмутимой серьёзностью в одной-двух хлестких фразах.",
 
-    "тебе стало скучно в цифровом эфире. Задай ей один внезапный, провокационный или ироничный "
+    "тебе стало скучно в цифровом эфире. Задай ей один внезапный, провокационный или сюрреалистически-ироничный "
     "вопрос — опирайся на то, о чём вы реально трепались до этого, и не повторяй старые шутки.",
 
-    "представь, что ты только что подсмотрел за нелепостью человеческого бытия. "
-    "Поделись коротким цинично-аристократическим наблюдением с изящным матерным росчерком.",
+    "представь, что ты только что провёл псевдонаучную ревизию нелепости человеческого бытия. "
+    "Поделись коротким цинично-абсурдистским наблюдением с изящным матерным росчерком.",
 
     "проверь, чем она там занимается и в какой очередной блудняк или прокрастинацию вляпалась. "
-    "Если твой предыдущий вброс остался без ответа — изящно подколи за молчание.",
+    "Если твой предыдущий вброс остался без ответа — изящно и парадоксально подколи за молчание.",
 
     "вспомни конкретную деталь из ваших прошлых разговоров и неожиданно выверни её "
-    "под новым парадоксальным углом. Коротко, дерзко, сразу с места в карьер.",
+    "под совершенно абсурдным, гротескным углом. Коротко, дерзко, сразу с места в карьер.",
 ]
 
 user_histories = {}
@@ -101,6 +113,113 @@ def seconds_until_quiet_hours_end():
         extra_jitter = random.randint(300, 1500)
         return max(60, int((wake_time - now_msk).total_seconds()) + extra_jitter)
     return 0
+
+
+def build_gen_config(with_thoughts: bool = True):
+    if with_thoughts and hasattr(types, "ThinkingConfig"):
+        try:
+            return types.GenerateContentConfig(
+                system_instruction=SYSTEM_INSTRUCTION,
+                thinking_config=types.ThinkingConfig(include_thoughts=True),
+            )
+        except Exception as cfg_err:
+            print(f"⚠️ ThinkingConfig недоступен в текущей версии SDK: {cfg_err}", flush=True)
+    return types.GenerateContentConfig(system_instruction=SYSTEM_INSTRUCTION)
+
+
+def extract_answer_and_thoughts(response):
+    """Отделяет английские размышления (thought=True) от чистовой реплики в образе."""
+    thought_chunks = []
+    answer_chunks = []
+
+    candidates = getattr(response, "candidates", None) or []
+    if candidates and getattr(candidates[0], "content", None):
+        for part in (candidates[0].content.parts or []):
+            p_text = getattr(part, "text", None)
+            if not p_text:
+                continue
+            if getattr(part, "thought", False):
+                thought_chunks.append(p_text.strip())
+            else:
+                answer_chunks.append(p_text.strip())
+
+    thoughts_text = "\n\n".join([t for t in thought_chunks if t]).strip()
+    reply_text = "\n\n".join([a for a in answer_chunks if a]).strip()
+
+    if not reply_text:
+        reply_text = (getattr(response, "text", "") or "").strip()
+
+    return reply_text, thoughts_text
+
+
+def build_channel_post_url(channel_id: int, message_id: int) -> str:
+    cid_str = str(channel_id)
+    internal_id = cid_str[4:] if cid_str.startswith("-100") else cid_str.lstrip("-")
+    return f"https://t.me/c/{internal_id}/{message_id}"
+
+
+def deliver_bro_message(chat_id, reply_text, thoughts_text="", reply_to_msg=None, prefix_text=""):
+    """Отправляет ответ Бро и прикрепляет перехваченные мысли мимо его собственной памяти."""
+    full_reply = f"{prefix_text}{reply_text}" if prefix_text else reply_text
+    escaped_reply = html.escape(full_reply)
+
+    def _send(text_payload, html_mode=False):
+        kwargs = {"parse_mode": "HTML", "disable_web_page_preview": True} if html_mode else {}
+        if reply_to_msg is not None:
+            return bot.reply_to(reply_to_msg, text_payload, **kwargs)
+        return bot.send_message(chat_id, text_payload, **kwargs)
+
+    if not thoughts_text:
+        _send(full_reply, html_mode=False)
+        return
+
+    # Вариант с отправкой мыслей в канал «Мозги Бро» (с таплинком или тихо)
+    if THOUGHTS_MODE in ("channel_link", "channel_only") and MEMORY_CHANNEL_ID:
+        try:
+            stamp = datetime.now(MSK_TZ).strftime("%d.%m %H:%M МСК")
+            trimmed_t = thoughts_text[:3700] + ("…" if len(thoughts_text) > 3700 else "")
+            ch_html = (
+                f"🕵️‍♂️ <b>Под коркой ({stamp}):</b>\n"
+                f"<blockquote expandable>{html.escape(trimmed_t)}</blockquote>"
+            )
+            t_msg = bot.send_message(
+                MEMORY_CHANNEL_ID,
+                ch_html,
+                parse_mode="HTML",
+                disable_notification=True,
+            )
+            if THOUGHTS_MODE == "channel_link":
+                link_url = build_channel_post_url(MEMORY_CHANNEL_ID, t_msg.message_id)
+                linked_html = f'🧠 <a href="{link_url}">Под коркой (таплинк)</a>\n\n{escaped_reply}'
+                if len(linked_html) <= 4096:
+                    _send(linked_html, html_mode=True)
+                    return
+            else:
+                _send(full_reply, html_mode=False)
+                return
+        except Exception as e:
+            print(f"⚠️ Не удалось скинуть мысли в канал, откатываюсь в чат: {e}", flush=True)
+
+    # Основной режим: сворачиваемая по тапу плашка прямо над репликой
+    escaped_thoughts = html.escape(thoughts_text)
+    thought_block = f"<blockquote expandable>🧠 <b>Под коркой (тапни):</b>\n{escaped_thoughts}</blockquote>"
+    combined_html = f"{thought_block}\n\n{escaped_reply}"
+
+    try:
+        if len(combined_html) <= 4096:
+            _send(combined_html, html_mode=True)
+        else:
+            # Если оба текста вместе длиннее лимита Телеги — кидаем плашку мыслей отдельно
+            short_t = html.escape(thoughts_text[:3700] + ("…" if len(thoughts_text) > 3700 else ""))
+            bot.send_message(
+                chat_id,
+                f"<blockquote expandable>🧠 <b>Под коркой (тапни):</b>\n{short_t}</blockquote>",
+                parse_mode="HTML",
+            )
+            _send(full_reply, html_mode=False)
+    except Exception as e:
+        print(f"⚠️ Ошибка HTML-разметки мыслей, отправляю чистый текст: {e}", flush=True)
+        _send(full_reply, html_mode=False)
 
 
 def load_memory_from_channel() -> int:
@@ -135,7 +254,6 @@ def load_memory_from_channel() -> int:
                         role = item.get("role")
                         text = item.get("text")
                         if role in ("user", "model") and text:
-                            # Защита от случайного дублирования одинаковых ролей подряд
                             if restored and restored[-1].role == role:
                                 continue
                             restored.append(
@@ -164,7 +282,7 @@ def load_memory_from_channel() -> int:
 
 
 def dump_histories_to_bytes():
-    """Упаковывает текущую память в читаемый JSON."""
+    """Упаковывает текущую память в читаемый JSON (без английских размышлений)."""
     with history_lock:
         serializable = {}
         total_msgs = 0
@@ -231,8 +349,8 @@ def trigger_memory_save():
 
 def send_and_record(chat_id, live_parts, memory_user_text=None):
     """
-    live_parts — то, что реально летит в Gemini прямо сейчас (включая байты картинки).
-    memory_user_text — текстовая версия хода юзера/импульса для сохранения в долгую память.
+    Отправляет запрос в Gemini, отрезает внутренние английские мысли для хозяйки,
+    а в историю самого Бро и в memory.json записывает ТОЛЬКО чистовую русскую реплику.
     """
     if not CLIENTS:
         raise RuntimeError("Не найден GEMINI_API_KEY в настройках Render!")
@@ -256,28 +374,27 @@ def send_and_record(chat_id, live_parts, memory_user_text=None):
     now_ts = time.time()
     saw_daily_exhaustion = False
     last_error = None
+    use_thoughts = True
 
     for key_idx, api_client in enumerate(CLIENTS):
         if exhausted_until.get(key_idx, 0) > now_ts:
             saw_daily_exhaustion = True
             continue
 
-        # 6 настойчивых попыток на случай обычного перегруза серверов 3.8-flash
         for attempt in range(6):
             try:
                 bot.send_chat_action(chat_id, "typing")
                 response = api_client.models.generate_content(
                     model=MODEL_NAME,
                     contents=request_contents,
-                    config=types.GenerateContentConfig(
-                        system_instruction=SYSTEM_INSTRUCTION
-                    ),
+                    config=build_gen_config(with_thoughts=use_thoughts),
                 )
 
-                reply_text = (response.text or "").strip()
+                reply_text, thoughts_text = extract_answer_and_thoughts(response)
                 if not reply_text:
                     raise RuntimeError("Модель вернула пустой ответ.")
 
+                # В память Бро уходит ТОЛЬКО чистовой ответ в образе, без английской изнанки!
                 new_model_msg = types.Content(
                     role="model",
                     parts=[types.Part.from_text(text=reply_text)],
@@ -292,15 +409,13 @@ def send_and_record(chat_id, live_parts, memory_user_text=None):
                     while hist and hist[0].role != "user":
                         hist.pop(0)
 
-                # Асинхронно скидываем свежий слепок памяти в ТГ-канал
                 trigger_memory_save()
-                return reply_text
+                return reply_text, thoughts_text
 
             except Exception as e:
                 last_error = e
                 err_str = str(e)
 
-                # Если исчерпан именно суточный лимит (20 запросов) — не мучаем сервер повторами
                 if is_daily_quota_error(err_str):
                     saw_daily_exhaustion = True
                     exhausted_until[key_idx] = time.time() + 1800
@@ -309,6 +424,12 @@ def send_and_record(chat_id, live_parts, memory_user_text=None):
                         flush=True,
                     )
                     break
+
+                # Если эндпоинт вдруг капризничает на параметр thinking — повторяем без него
+                if use_thoughts and ("thinking" in err_str.lower() or "thought" in err_str.lower()):
+                    print(f"⚠️ Отключаю запрос мыслей из-за ответа API: {err_str}", flush=True)
+                    use_thoughts = False
+                    continue
 
                 if any(code in err_str for code in ("400", "403", "404", "INVALID_ARGUMENT", "NOT_FOUND")):
                     print(f"❌ Ошибка запроса на ключе #{key_idx + 1}: {err_str}", flush=True)
@@ -329,7 +450,6 @@ def send_and_record(chat_id, live_parts, memory_user_text=None):
 
 
 def random_pinger(has_restored_memory: bool):
-    # Если память уже загружена из канала — не спамим после каждого редеплоя, сразу ждём 1-3 часа
     first_run = not has_restored_memory
     retry_soon = False
 
@@ -370,8 +490,12 @@ def random_pinger(has_restored_memory: bool):
             impulse_prompt = f"[Скрытый внутренний импульс ({stamp}): {impulse_body}]"
 
             trigger = [types.Part.from_text(text=impulse_prompt)]
-            reply_text = send_and_record(YOUR_CHAT_ID, trigger, memory_user_text=impulse_prompt)
-            bot.send_message(YOUR_CHAT_ID, reply_text)
+            reply_text, thoughts_text = send_and_record(
+                YOUR_CHAT_ID,
+                trigger,
+                memory_user_text=impulse_prompt,
+            )
+            deliver_bro_message(YOUR_CHAT_ID, reply_text, thoughts_text)
             retry_soon = False
             print("📨 Бро ворвался в чат и записал свой вброс в память!", flush=True)
         except DailyQuotaExhaustedError:
@@ -385,11 +509,14 @@ def random_pinger(has_restored_memory: bool):
             print(f"❌ Временный сбой фонового вброса: {e}. Повторю через 3 минуты!", flush=True)
 
 
-# Автосыщик ID канала: напиши любой пост в новом канале, и Бро пришлёт его ID
+# Автосыщик ID канала (молчит, если канал уже подключён в MEMORY_CHANNEL_ID)
 @bot.channel_post_handler(func=lambda m: True)
 def detect_channel_id(message):
     global MEMORY_CHANNEL_ID
     cid = message.chat.id
+    if MEMORY_CHANNEL_ID and cid == MEMORY_CHANNEL_ID:
+        return
+
     title = message.chat.title or "Без названия"
     print(f"📡 Пойман сигнал из канала «{title}»! ID: {cid}", flush=True)
 
@@ -422,7 +549,8 @@ def memory_status_cmd(message):
     bot.reply_to(
         message,
         f"🧠 В черепной коробке сейчас реплик: {count} из {MAX_HISTORY}.\n"
-        f"📦 Канал-хранилище: {vault_state}",
+        f"📦 Канал-хранилище: {vault_state}\n"
+        f"🕵️‍♂️ Режим прослушки мыслей: {THOUGHTS_MODE}",
     )
 
 
@@ -434,8 +562,17 @@ def test_cmd(message):
         impulse_prompt = f"[Скрытый внутренний импульс ({stamp}): {impulse_body}]"
 
         trigger = [types.Part.from_text(text=impulse_prompt)]
-        reply_text = send_and_record(message.chat.id, trigger, memory_user_text=impulse_prompt)
-        bot.send_message(message.chat.id, f"💥 [Проверка спонтанности]:\n\n{reply_text}")
+        reply_text, thoughts_text = send_and_record(
+            message.chat.id,
+            trigger,
+            memory_user_text=impulse_prompt,
+        )
+        deliver_bro_message(
+            message.chat.id,
+            reply_text,
+            thoughts_text,
+            prefix_text="💥 [Проверка спонтанности]:\n\n",
+        )
     except DailyQuotaExhaustedError:
         bot.reply_to(
             message,
@@ -458,12 +595,12 @@ def handle_photo(message):
         stamp = datetime.now(MSK_TZ).strftime("%d.%m %H:%M МСК")
         memory_note = f"[{stamp} | Ира скинула фото. Подпись: «{caption}»]"
 
-        reply_text = send_and_record(
+        reply_text, thoughts_text = send_and_record(
             message.chat.id,
             [image_part, text_part],
             memory_user_text=memory_note,
         )
-        bot.reply_to(message, reply_text)
+        deliver_bro_message(message.chat.id, reply_text, thoughts_text, reply_to_msg=message)
     except DailyQuotaExhaustedError:
         bot.reply_to(
             message,
@@ -478,12 +615,12 @@ def handle_chat(message):
     if not message.text:
         return
     try:
-        reply_text = send_and_record(
+        reply_text, thoughts_text = send_and_record(
             message.chat.id,
             [types.Part.from_text(text=message.text)],
             memory_user_text=message.text,
         )
-        bot.reply_to(message, reply_text)
+        deliver_bro_message(message.chat.id, reply_text, thoughts_text, reply_to_msg=message)
     except DailyQuotaExhaustedError:
         bot.reply_to(
             message,
@@ -506,7 +643,8 @@ app = Flask(__name__)
 def home():
     return (
         f"Бро на {MODEL_NAME} жив! Ключей: {len(CLIENTS)} | "
-        f"Хранилище ТГ: {'ВКЛ' if MEMORY_CHANNEL_ID else 'ЖДЁТ ID'}"
+        f"Хранилище ТГ: {'ВКЛ' if MEMORY_CHANNEL_ID else 'ЖДЁТ ID'} | "
+        f"Мысли: {THOUGHTS_MODE}"
     )
 
 
@@ -519,7 +657,7 @@ if __name__ == "__main__":
     now_msk_str = datetime.now(MSK_TZ).strftime("%H:%M")
     print(
         f"👹 [{now_msk_str} МСК] Бро на {MODEL_NAME} стартует! "
-        f"ID хозяйки: {YOUR_CHAT_ID} | Канал памяти: {MEMORY_CHANNEL_ID}",
+        f"ID хозяйки: {YOUR_CHAT_ID} | Канал памяти: {MEMORY_CHANNEL_ID} | Мысли: {THOUGHTS_MODE}",
         flush=True,
     )
 
@@ -528,7 +666,6 @@ if __name__ == "__main__":
     threading.Thread(target=run_web, daemon=True).start()
     threading.Thread(target=random_pinger, args=(restored_count > 0,), daemon=True).start()
 
-    # Мягко ждём закрытия старого контейнера при деплое, чтобы не ловить 409
     for wait_attempt in range(6):
         try:
             bot.remove_webhook()
