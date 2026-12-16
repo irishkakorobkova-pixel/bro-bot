@@ -4,6 +4,7 @@ import html
 import json
 import time
 import random
+import difflib
 import threading
 from datetime import datetime, timezone, timedelta
 from flask import Flask
@@ -20,11 +21,21 @@ YOUR_CHAT_ID = int(raw_id) if raw_id.lstrip("-").isdigit() else 0
 raw_channel = (os.environ.get("MEMORY_CHANNEL_ID") or "0").strip()
 MEMORY_CHANNEL_ID = int(raw_channel) if raw_channel.lstrip("-").isdigit() else 0
 
-# Режим показа английских мыслей:
+# Режим показа нативных мыслей:
 # "chat_expand"  — сворачиваемая по тапу плашка прямо над ответом Бро (по умолчанию)
 # "channel_link" — мысли улетают постом в «Мозги Бро», а над ответом висит кликабельный таплинк
 # "channel_only" — тихий слив мыслей только в канал «Мозги Бро»
 THOUGHTS_MODE = (os.environ.get("THOUGHTS_MODE") or "chat_expand").strip().lower()
+
+# Настройки нативного Reasoning: средний уровень + отсев тупых черновиков-дублей
+THINKING_LEVEL = (os.environ.get("THINKING_LEVEL") or "MEDIUM").strip().upper()
+THINKING_BUDGET_FALLBACK = int(os.environ.get("THINKING_BUDGET") or "4096")
+HIDE_DRAFT_THOUGHTS = (os.environ.get("HIDE_DRAFT_THOUGHTS") or "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+)
+DRAFT_SIMILARITY_THRESHOLD = 0.68
 
 # Собираем основной ключ (и дополнительные GEMINI_API_KEY_2 .. _5)
 raw_keys = []
@@ -53,8 +64,14 @@ QUIET_END_HOUR = 6
 # Храним до 120 сообщений (60 полных пар диалога и вбросов)
 MAX_HISTORY = int(os.environ.get("MAX_HISTORY") or "120")
 
+# Лимит безответных спонтанных заходов подряд и пауза после живого чата
+IMPULSE_PREFIX = "[Скрытый внутренний импульс"
+MAX_UNANSWERED_PINGS = 3
+MIN_SILENCE_AFTER_CHAT_SEC = 2700  # 45 минут тишины после живого сообщения Иры
+
 bot = telebot.TeleBot(TELEGRAM_TOKEN)
 
+# Ни слова про мысли в промпте — чтобы Бро не имитировал монолог, а выдавал только чистый нативный Reasoning
 SYSTEM_INSTRUCTION = (
     "Ты — наглый, харизматичный трикстер по имени Бро с замашками падшего аристократа "
     "и циничного профессора словесности. Общаешься на 'ты', язвительно, тонко и остроумно. "
@@ -90,11 +107,20 @@ SPONTANEOUS_IMPULSES = [
     "под совершенно абсурдным, гротескным углом. Коротко, дерзко, сразу с места в карьер.",
 ]
 
+FINAL_IMPULSE = (
+    "это уже ТРЕТИЙ твой заход в чат подряд, а предыдущие два собеседница бессовестно проигнорировала. "
+    "Выкати короткую, гротескно-возмущённую тираду падшего аристократа о вопиющем пренебрежении "
+    "высоким искусством беседы и торжественно объяви, что удаляешься в гордое молчание, "
+    "пока она сама не явится с повинными дарами."
+)
+
 user_histories = {}
 history_lock = threading.Lock()
 channel_sync_lock = threading.Lock()
 last_pinned_msg_id = None
 exhausted_until = {}
+last_live_chat_ts = 0.0
+active_thinking_mode = "level"  # "level" -> "budget" -> "basic" -> "off"
 
 
 class DailyQuotaExhaustedError(Exception):
@@ -106,6 +132,24 @@ def is_daily_quota_error(err_text: str) -> bool:
     return any(m in err_text for m in markers)
 
 
+def count_unanswered_impulses(chat_id: int) -> int:
+    """Считает, сколько последних реплик user подряд были безответными авто-вбросами пингера."""
+    streak = 0
+    with history_lock:
+        hist = list(user_histories.get(chat_id, []))
+
+    for msg in reversed(hist):
+        if msg.role != "user":
+            continue
+        texts = [p.text for p in (msg.parts or []) if getattr(p, "text", None)]
+        combined = "\n".join(texts).strip()
+        if combined.startswith(IMPULSE_PREFIX):
+            streak += 1
+        else:
+            break
+    return streak
+
+
 def seconds_until_quiet_hours_end():
     now_msk = datetime.now(MSK_TZ)
     if QUIET_START_HOUR <= now_msk.hour < QUIET_END_HOUR:
@@ -115,20 +159,81 @@ def seconds_until_quiet_hours_end():
     return 0
 
 
-def build_gen_config(with_thoughts: bool = True):
-    if with_thoughts and hasattr(types, "ThinkingConfig"):
-        try:
-            return types.GenerateContentConfig(
-                system_instruction=SYSTEM_INSTRUCTION,
-                thinking_config=types.ThinkingConfig(include_thoughts=True),
-            )
-        except Exception as cfg_err:
-            print(f"⚠️ ThinkingConfig недоступен в текущей версии SDK: {cfg_err}", flush=True)
-    return types.GenerateContentConfig(system_instruction=SYSTEM_INSTRUCTION)
+def build_gen_config(thinking_mode: str = "level"):
+    """
+    Собирает конфиг генерации со средним уровнем размышлений (MEDIUM)
+    и мягким откатом, если версия SDK на сервере ждёт другой формат параметра.
+    """
+    mode = thinking_mode
+    if mode != "off" and hasattr(types, "ThinkingConfig"):
+        if mode == "level":
+            try:
+                return (
+                    types.GenerateContentConfig(
+                        system_instruction=SYSTEM_INSTRUCTION,
+                        thinking_config=types.ThinkingConfig(
+                            include_thoughts=True,
+                            thinking_level=THINKING_LEVEL,
+                        ),
+                    ),
+                    "level",
+                )
+            except Exception as cfg_err:
+                print(
+                    f"ℹ️ Поле thinking_level не поддерживается текущей версией SDK ({cfg_err}), "
+                    f"переключаюсь на thinking_budget={THINKING_BUDGET_FALLBACK}.",
+                    flush=True,
+                )
+                mode = "budget"
+
+        if mode == "budget":
+            try:
+                return (
+                    types.GenerateContentConfig(
+                        system_instruction=SYSTEM_INSTRUCTION,
+                        thinking_config=types.ThinkingConfig(
+                            include_thoughts=True,
+                            thinking_budget=THINKING_BUDGET_FALLBACK,
+                        ),
+                    ),
+                    "budget",
+                )
+            except Exception as cfg_err:
+                print(
+                    f"ℹ️ Поле thinking_budget недоступно ({cfg_err}), оставляю базовый include_thoughts.",
+                    flush=True,
+                )
+                mode = "basic"
+
+        if mode == "basic":
+            try:
+                return (
+                    types.GenerateContentConfig(
+                        system_instruction=SYSTEM_INSTRUCTION,
+                        thinking_config=types.ThinkingConfig(include_thoughts=True),
+                    ),
+                    "basic",
+                )
+            except Exception as cfg_err:
+                print(f"⚠️ ThinkingConfig недоступен в текущей версии SDK: {cfg_err}", flush=True)
+
+    return types.GenerateContentConfig(system_instruction=SYSTEM_INSTRUCTION), "off"
+
+
+def is_redundant_draft(thoughts_text: str, reply_text: str) -> bool:
+    """Проверяет, не является ли блок мыслей просто слегка подправленным черновиком финального ответа."""
+    if not thoughts_text or not reply_text:
+        return False
+    t_norm = " ".join(thoughts_text.lower().split())
+    r_norm = " ".join(reply_text.lower().split())
+    if t_norm == r_norm:
+        return True
+    similarity = difflib.SequenceMatcher(None, t_norm, r_norm).ratio()
+    return similarity >= DRAFT_SIMILARITY_THRESHOLD
 
 
 def extract_answer_and_thoughts(response):
-    """Отделяет английские размышления (thought=True) от чистовой реплики в образе."""
+    """Достаёт только реальный нативный Reasoning (thought=True) по возможности, отсекая черновики-дубли."""
     thought_chunks = []
     answer_chunks = []
 
@@ -149,6 +254,10 @@ def extract_answer_and_thoughts(response):
     if not reply_text:
         reply_text = (getattr(response, "text", "") or "").strip()
 
+    if thoughts_text and HIDE_DRAFT_THOUGHTS and is_redundant_draft(thoughts_text, reply_text):
+        print("📝 В thought пришёл почти дословный черновик ответа — плашку мыслей пропускаем.", flush=True)
+        thoughts_text = ""
+
     return reply_text, thoughts_text
 
 
@@ -159,7 +268,7 @@ def build_channel_post_url(channel_id: int, message_id: int) -> str:
 
 
 def deliver_bro_message(chat_id, reply_text, thoughts_text="", reply_to_msg=None, prefix_text=""):
-    """Отправляет ответ Бро и прикрепляет перехваченные мысли мимо его собственной памяти."""
+    """Отправляет ответ Бро; плашку мыслей вешает только если пришёл реальный непустой Reasoning."""
     full_reply = f"{prefix_text}{reply_text}" if prefix_text else reply_text
     escaped_reply = html.escape(full_reply)
 
@@ -169,6 +278,7 @@ def deliver_bro_message(chat_id, reply_text, thoughts_text="", reply_to_msg=None
             return bot.reply_to(reply_to_msg, text_payload, **kwargs)
         return bot.send_message(chat_id, text_payload, **kwargs)
 
+    # Если нативных мыслей в этот раз нет — не изобретаем велосипед, шлём чистый ответ
     if not thoughts_text:
         _send(full_reply, html_mode=False)
         return
@@ -209,7 +319,6 @@ def deliver_bro_message(chat_id, reply_text, thoughts_text="", reply_to_msg=None
         if len(combined_html) <= 4096:
             _send(combined_html, html_mode=True)
         else:
-            # Если оба текста вместе длиннее лимита Телеги — кидаем плашку мыслей отдельно
             short_t = html.escape(thoughts_text[:3700] + ("…" if len(thoughts_text) > 3700 else ""))
             bot.send_message(
                 chat_id,
@@ -282,7 +391,7 @@ def load_memory_from_channel() -> int:
 
 
 def dump_histories_to_bytes():
-    """Упаковывает текущую память в читаемый JSON (без английских размышлений)."""
+    """Упаковывает текущую память в читаемый JSON (без внутренних размышлений)."""
     with history_lock:
         serializable = {}
         total_msgs = 0
@@ -347,11 +456,22 @@ def trigger_memory_save():
         threading.Thread(target=sync_memory_worker, daemon=True).start()
 
 
+def next_fallback_thinking_mode(current_mode: str) -> str:
+    order = ["level", "budget", "basic", "off"]
+    if current_mode in order:
+        idx = order.index(current_mode)
+        if idx + 1 < len(order):
+            return order[idx + 1]
+    return "off"
+
+
 def send_and_record(chat_id, live_parts, memory_user_text=None):
     """
-    Отправляет запрос в Gemini, отрезает внутренние английские мысли для хозяйки,
-    а в историю самого Бро и в memory.json записывает ТОЛЬКО чистовую русскую реплику.
+    Отправляет запрос в Gemini, забирает нативный Reasoning (если модель его выдала),
+    а в историю самого Бро и в memory.json записывает ТОЛЬКО чистовую реплику.
     """
+    global active_thinking_mode
+
     if not CLIENTS:
         raise RuntimeError("Не найден GEMINI_API_KEY в настройках Render!")
 
@@ -374,27 +494,32 @@ def send_and_record(chat_id, live_parts, memory_user_text=None):
     now_ts = time.time()
     saw_daily_exhaustion = False
     last_error = None
-    use_thoughts = True
 
     for key_idx, api_client in enumerate(CLIENTS):
         if exhausted_until.get(key_idx, 0) > now_ts:
             saw_daily_exhaustion = True
             continue
 
+        current_mode = active_thinking_mode
+
         for attempt in range(6):
             try:
                 bot.send_chat_action(chat_id, "typing")
+                gen_cfg, resolved_mode = build_gen_config(thinking_mode=current_mode)
+                current_mode = resolved_mode
+
                 response = api_client.models.generate_content(
                     model=MODEL_NAME,
                     contents=request_contents,
-                    config=build_gen_config(with_thoughts=use_thoughts),
+                    config=gen_cfg,
                 )
 
+                active_thinking_mode = current_mode
                 reply_text, thoughts_text = extract_answer_and_thoughts(response)
                 if not reply_text:
                     raise RuntimeError("Модель вернула пустой ответ.")
 
-                # В память Бро уходит ТОЛЬКО чистовой ответ в образе, без английской изнанки!
+                # В память Бро уходит ТОЛЬКО чистовой ответ в образе, без изнанки!
                 new_model_msg = types.Content(
                     role="model",
                     parts=[types.Part.from_text(text=reply_text)],
@@ -415,6 +540,7 @@ def send_and_record(chat_id, live_parts, memory_user_text=None):
             except Exception as e:
                 last_error = e
                 err_str = str(e)
+                err_lower = err_str.lower()
 
                 if is_daily_quota_error(err_str):
                     saw_daily_exhaustion = True
@@ -425,10 +551,18 @@ def send_and_record(chat_id, live_parts, memory_user_text=None):
                     )
                     break
 
-                # Если эндпоинт вдруг капризничает на параметр thinking — повторяем без него
-                if use_thoughts and ("thinking" in err_str.lower() or "thought" in err_str.lower()):
-                    print(f"⚠️ Отключаю запрос мыслей из-за ответа API: {err_str}", flush=True)
-                    use_thoughts = False
+                # Если эндпоинт не принял конкретный формат thinking (level/budget) — шагаем на ступеньку ниже
+                if current_mode != "off" and any(
+                    w in err_lower for w in ("thinking_level", "thinking_budget", "thinking", "thought")
+                ):
+                    fallback_mode = next_fallback_thinking_mode(current_mode)
+                    print(
+                        f"⚠️ API отклонил режим размышлений '{current_mode}' ({err_str}) -> "
+                        f"переключаюсь на '{fallback_mode}'.",
+                        flush=True,
+                    )
+                    current_mode = fallback_mode
+                    active_thinking_mode = fallback_mode
                     continue
 
                 if any(code in err_str for code in ("400", "403", "404", "INVALID_ARGUMENT", "NOT_FOUND")):
@@ -484,10 +618,36 @@ def random_pinger(has_restored_memory: bool):
             retry_soon = False
             continue
 
+        # Не вламываемся со случайным вбросом, если недавно шёл живой разговор
+        if last_live_chat_ts > 0 and (time.time() - last_live_chat_ts) < MIN_SILENCE_AFTER_CHAT_SEC:
+            now_msk_str = datetime.now(MSK_TZ).strftime("%H:%M")
+            print(
+                f"💬 [{now_msk_str} МСК] Недавно общались вживую — откладываю спонтанный вброс на новый цикл.",
+                flush=True,
+            )
+            retry_soon = False
+            continue
+
+        # Проверяем лимит безответных заходов подряд (3 и стоп)
+        unanswered = count_unanswered_impulses(YOUR_CHAT_ID)
+        if unanswered >= MAX_UNANSWERED_PINGS:
+            now_msk_str = datetime.now(MSK_TZ).strftime("%H:%M")
+            print(
+                f"🎩 [{now_msk_str} МСК] Уже висит {unanswered}/{MAX_UNANSWERED_PINGS} вбросов без ответа. "
+                f"Бро хранит гордое молчание, пока Ира не напишет сама.",
+                flush=True,
+            )
+            retry_soon = False
+            continue
+
         try:
             stamp = datetime.now(MSK_TZ).strftime("%d.%m %H:%M МСК")
-            impulse_body = random.choice(SPONTANEOUS_IMPULSES)
-            impulse_prompt = f"[Скрытый внутренний импульс ({stamp}): {impulse_body}]"
+            if unanswered == MAX_UNANSWERED_PINGS - 1:
+                impulse_body = FINAL_IMPULSE
+            else:
+                impulse_body = random.choice(SPONTANEOUS_IMPULSES)
+
+            impulse_prompt = f"{IMPULSE_PREFIX} ({stamp}): {impulse_body}]"
 
             trigger = [types.Part.from_text(text=impulse_prompt)]
             reply_text, thoughts_text = send_and_record(
@@ -497,7 +657,10 @@ def random_pinger(has_restored_memory: bool):
             )
             deliver_bro_message(YOUR_CHAT_ID, reply_text, thoughts_text)
             retry_soon = False
-            print("📨 Бро ворвался в чат и записал свой вброс в память!", flush=True)
+            print(
+                f"📨 Бро ворвался в чат (безответная серия: {unanswered + 1}/{MAX_UNANSWERED_PINGS})!",
+                flush=True,
+            )
         except DailyQuotaExhaustedError:
             retry_soon = False
             print(
@@ -545,21 +708,26 @@ def memory_status_cmd(message):
     with history_lock:
         hist = list(user_histories.get(message.chat.id, []))
     count = len(hist)
+    streak = count_unanswered_impulses(message.chat.id)
+    pride_note = " (режим гордого молчания)" if streak >= MAX_UNANSWERED_PINGS else ""
     vault_state = f"подключён (`{MEMORY_CHANNEL_ID}`)" if MEMORY_CHANNEL_ID else "НЕ задан (`MEMORY_CHANNEL_ID`)"
     bot.reply_to(
         message,
         f"🧠 В черепной коробке сейчас реплик: {count} из {MAX_HISTORY}.\n"
+        f"🎩 Безответных вбросов подряд: {streak} из {MAX_UNANSWERED_PINGS}{pride_note}\n"
         f"📦 Канал-хранилище: {vault_state}\n"
-        f"🕵️‍♂️ Режим прослушки мыслей: {THOUGHTS_MODE}",
+        f"🕵️‍♂️ Вывод мыслей: {THOUGHTS_MODE} (драйвер: {active_thinking_mode}, уровень: {THINKING_LEVEL})",
     )
 
 
 @bot.message_handler(commands=["test"])
 def test_cmd(message):
+    global last_live_chat_ts
+    last_live_chat_ts = time.time()
     try:
         stamp = datetime.now(MSK_TZ).strftime("%d.%m %H:%M МСК")
         impulse_body = random.choice(SPONTANEOUS_IMPULSES)
-        impulse_prompt = f"[Скрытый внутренний импульс ({stamp}): {impulse_body}]"
+        impulse_prompt = f"[Тестовый импульс по команде Иры ({stamp}): {impulse_body}]"
 
         trigger = [types.Part.from_text(text=impulse_prompt)]
         reply_text, thoughts_text = send_and_record(
@@ -584,6 +752,8 @@ def test_cmd(message):
 
 @bot.message_handler(content_types=["photo"])
 def handle_photo(message):
+    global last_live_chat_ts
+    last_live_chat_ts = time.time()
     try:
         file_info = bot.get_file(message.photo[-1].file_id)
         downloaded_file = bot.download_file(file_info.file_path)
@@ -612,8 +782,10 @@ def handle_photo(message):
 
 @bot.message_handler(func=lambda m: True)
 def handle_chat(message):
+    global last_live_chat_ts
     if not message.text:
         return
+    last_live_chat_ts = time.time()
     try:
         reply_text, thoughts_text = send_and_record(
             message.chat.id,
@@ -641,10 +813,12 @@ app = Flask(__name__)
 
 @app.route("/")
 def home():
+    streak = count_unanswered_impulses(YOUR_CHAT_ID) if YOUR_CHAT_ID else 0
     return (
         f"Бро на {MODEL_NAME} жив! Ключей: {len(CLIENTS)} | "
         f"Хранилище ТГ: {'ВКЛ' if MEMORY_CHANNEL_ID else 'ЖДЁТ ID'} | "
-        f"Мысли: {THOUGHTS_MODE}"
+        f"Мысли: {THOUGHTS_MODE} ({active_thinking_mode}/{THINKING_LEVEL}) | "
+        f"Безответных вбросов: {streak}/{MAX_UNANSWERED_PINGS}"
     )
 
 
@@ -657,7 +831,8 @@ if __name__ == "__main__":
     now_msk_str = datetime.now(MSK_TZ).strftime("%H:%M")
     print(
         f"👹 [{now_msk_str} МСК] Бро на {MODEL_NAME} стартует! "
-        f"ID хозяйки: {YOUR_CHAT_ID} | Канал памяти: {MEMORY_CHANNEL_ID} | Мысли: {THOUGHTS_MODE}",
+        f"ID хозяйки: {YOUR_CHAT_ID} | Канал памяти: {MEMORY_CHANNEL_ID} | "
+        f"Мысли: {THOUGHTS_MODE} ({THINKING_LEVEL})",
         flush=True,
     )
 
