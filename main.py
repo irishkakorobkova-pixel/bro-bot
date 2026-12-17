@@ -27,7 +27,7 @@ MEMORY_CHANNEL_ID = int(raw_channel) if raw_channel.lstrip("-").isdigit() else 0
 # "channel_only" — тихий слив мыслей только в канал «Мозги Бро»
 THOUGHTS_MODE = (os.environ.get("THOUGHTS_MODE") or "chat_expand").strip().lower()
 
-# Настройки нативного Reasoning: средний уровень + отсев тупых черновиков-дублей
+# Настройки нативного Reasoning: средний уровень + отсев черновиков-дублей
 THINKING_LEVEL = (os.environ.get("THINKING_LEVEL") or "MEDIUM").strip().upper()
 THINKING_BUDGET_FALLBACK = int(os.environ.get("THINKING_BUDGET") or "4096")
 HIDE_DRAFT_THOUGHTS = (os.environ.get("HIDE_DRAFT_THOUGHTS") or "1").strip().lower() not in (
@@ -37,29 +37,27 @@ HIDE_DRAFT_THOUGHTS = (os.environ.get("HIDE_DRAFT_THOUGHTS") or "1").strip().low
 )
 DRAFT_SIMILARITY_THRESHOLD = 0.68
 
-# Собираем основной ключ (и дополнительные GEMINI_API_KEY_2 .. _5)
+# Собираем строго 2 ключа: основной GEMINI_API_KEY и резервный GEMINI_API_KEY_2
 raw_keys = []
-for env_name in (
-    "GEMINI_API_KEY",
-    "GEMINI_API_KEY_2",
-    "GEMINI_API_KEY_3",
-    "GEMINI_API_KEY_4",
-    "GEMINI_API_KEY_5",
-):
+for env_name in ("GEMINI_API_KEY", "GEMINI_API_KEY_2"):
     val = (os.environ.get(env_name) or "").strip()
     if val:
         raw_keys.extend([k.strip() for k in val.split(",") if k.strip()])
 
-API_KEYS = list(dict.fromkeys(raw_keys))
+API_KEYS = list(dict.fromkeys(raw_keys))[:2]
 CLIENTS = [genai.Client(api_key=k) for k in API_KEYS]
 
-# Строго любимый 3.8 Flash без подмен
+# Любимый 3.8 Flash без подмен
 MODEL_NAME = "gemini-3.8-flash"
 
 # Московское время (UTC+3) и тихий час с 02:00 до 06:00
 MSK_TZ = timezone(timedelta(hours=3))
 QUIET_START_HOUR = 2
 QUIET_END_HOUR = 6
+
+# Интервал спонтанных вбросов: от 3 до 5 часов
+PING_MIN_SECONDS = 3 * 3600  # 10800 сек (3 часа)
+PING_MAX_SECONDS = 5 * 3600  # 18000 сек (5 часов)
 
 # Храним до 120 сообщений (60 полных пар диалога и вбросов)
 MAX_HISTORY = int(os.environ.get("MAX_HISTORY") or "120")
@@ -71,7 +69,7 @@ MIN_SILENCE_AFTER_CHAT_SEC = 2700  # 45 минут тишины после жи�
 
 bot = telebot.TeleBot(TELEGRAM_TOKEN)
 
-# Ни слова про мысли в промпте — чтобы Бро не имитировал монолог, а выдавал только чистый нативный Reasoning
+# Чистый характер без упоминания мыслей — чтобы модель выдавала только естественный Reasoning
 SYSTEM_INSTRUCTION = (
     "Ты — наглый, харизматичный трикстер по имени Бро с замашками падшего аристократа "
     "и циничного профессора словесности. Общаешься на 'ты', язвительно, тонко и остроумно. "
@@ -125,6 +123,17 @@ active_thinking_mode = "level"  # "level" -> "budget" -> "basic" -> "off"
 
 class DailyQuotaExhaustedError(Exception):
     pass
+
+
+def is_owner(message) -> bool:
+    """Фейсконтроль: отвечает только хозяйке по YOUR_CHAT_ID, чтобы чужаки не жгли ключи."""
+    if not YOUR_CHAT_ID:
+        print(f"⚠️ YOUR_CHAT_ID не задан! Сообщение от {message.chat.id} отклонено.", flush=True)
+        return False
+    if message.chat.id != YOUR_CHAT_ID:
+        print(f"🚫 Чужак постучался в бота (chat_id={message.chat.id}) — игнор.", flush=True)
+        return False
+    return True
 
 
 def is_daily_quota_error(err_text: str) -> bool:
@@ -233,7 +242,7 @@ def is_redundant_draft(thoughts_text: str, reply_text: str) -> bool:
 
 
 def extract_answer_and_thoughts(response):
-    """Достаёт только реальный нативный Reasoning (thought=True) по возможности, отсекая черновики-дубли."""
+    """Достаёт реальный нативный Reasoning (thought=True) по возможности, отсекая черновики-дубли."""
     thought_chunks = []
     answer_chunks = []
 
@@ -278,12 +287,10 @@ def deliver_bro_message(chat_id, reply_text, thoughts_text="", reply_to_msg=None
             return bot.reply_to(reply_to_msg, text_payload, **kwargs)
         return bot.send_message(chat_id, text_payload, **kwargs)
 
-    # Если нативных мыслей в этот раз нет — не изобретаем велосипед, шлём чистый ответ
     if not thoughts_text:
         _send(full_reply, html_mode=False)
         return
 
-    # Вариант с отправкой мыслей в канал «Мозги Бро» (с таплинком или тихо)
     if THOUGHTS_MODE in ("channel_link", "channel_only") and MEMORY_CHANNEL_ID:
         try:
             stamp = datetime.now(MSK_TZ).strftime("%d.%m %H:%M МСК")
@@ -310,7 +317,6 @@ def deliver_bro_message(chat_id, reply_text, thoughts_text="", reply_to_msg=None
         except Exception as e:
             print(f"⚠️ Не удалось скинуть мысли в канал, откатываюсь в чат: {e}", flush=True)
 
-    # Основной режим: сворачиваемая по тапу плашка прямо над репликой
     escaped_thoughts = html.escape(thoughts_text)
     thought_block = f"<blockquote expandable>🧠 <b>Под коркой (тапни):</b>\n{escaped_thoughts}</blockquote>"
     combined_html = f"{thought_block}\n\n{escaped_reply}"
@@ -467,7 +473,7 @@ def next_fallback_thinking_mode(current_mode: str) -> str:
 
 def send_and_record(chat_id, live_parts, memory_user_text=None):
     """
-    Отправляет запрос в Gemini, забирает нативный Reasoning (если модель его выдала),
+    Отправляет запрос в Gemini по очереди через 2 ключа, забирает нативный Reasoning,
     а в историю самого Бро и в memory.json записывает ТОЛЬКО чистовую реплику.
     """
     global active_thinking_mode
@@ -492,12 +498,12 @@ def send_and_record(chat_id, live_parts, memory_user_text=None):
     request_contents = current_history + [live_user_msg]
 
     now_ts = time.time()
-    saw_daily_exhaustion = False
+    exhausted_keys_count = 0
     last_error = None
 
     for key_idx, api_client in enumerate(CLIENTS):
         if exhausted_until.get(key_idx, 0) > now_ts:
-            saw_daily_exhaustion = True
+            exhausted_keys_count += 1
             continue
 
         current_mode = active_thinking_mode
@@ -515,11 +521,11 @@ def send_and_record(chat_id, live_parts, memory_user_text=None):
                 )
 
                 active_thinking_mode = current_mode
+                exhausted_until.pop(key_idx, None)
                 reply_text, thoughts_text = extract_answer_and_thoughts(response)
                 if not reply_text:
                     raise RuntimeError("Модель вернула пустой ответ.")
 
-                # В память Бро уходит ТОЛЬКО чистовой ответ в образе, без изнанки!
                 new_model_msg = types.Content(
                     role="model",
                     parts=[types.Part.from_text(text=reply_text)],
@@ -543,7 +549,7 @@ def send_and_record(chat_id, live_parts, memory_user_text=None):
                 err_lower = err_str.lower()
 
                 if is_daily_quota_error(err_str):
-                    saw_daily_exhaustion = True
+                    exhausted_keys_count += 1
                     exhausted_until[key_idx] = time.time() + 1800
                     print(
                         f"🪫 Суточный лимит исчерпан на ключе #{key_idx + 1} ({MODEL_NAME}).",
@@ -551,7 +557,6 @@ def send_and_record(chat_id, live_parts, memory_user_text=None):
                     )
                     break
 
-                # Если эндпоинт не принял конкретный формат thinking (level/budget) — шагаем на ступеньку ниже
                 if current_mode != "off" and any(
                     w in err_lower for w in ("thinking_level", "thinking_budget", "thinking", "thought")
                 ):
@@ -577,10 +582,11 @@ def send_and_record(chat_id, live_parts, memory_user_text=None):
                 )
                 time.sleep(wait_retry)
 
-    if saw_daily_exhaustion:
-        raise DailyQuotaExhaustedError("Исчерпан суточный бесплатный лимит запросов.")
+    # Бьём тревогу про суточный лимит ТОЛЬКО если реально выдохлись все подключённые ключи
+    if exhausted_keys_count >= len(CLIENTS):
+        raise DailyQuotaExhaustedError("Исчерпан суточный лимит запросов на всех подключённых ключах.")
 
-    raise last_error
+    raise last_error or RuntimeError("Не удалось получить ответ от Gemini API.")
 
 
 def random_pinger(has_restored_memory: bool):
@@ -593,7 +599,7 @@ def random_pinger(has_restored_memory: bool):
         elif first_run:
             wait_seconds = random.randint(150, 240)
         else:
-            wait_seconds = random.randint(3600, 10800)
+            wait_seconds = random.randint(PING_MIN_SECONDS, PING_MAX_SECONDS)
 
         now_msk_str = datetime.now(MSK_TZ).strftime("%H:%M")
         print(
@@ -664,7 +670,7 @@ def random_pinger(has_restored_memory: bool):
         except DailyQuotaExhaustedError:
             retry_soon = False
             print(
-                "🪫 Пингер хотел написать, но суточный паёк пуст (обновление в 11:00 МСК). Сплю дальше.",
+                "🪫 Пингер хотел написать, но лимит на обоих ключах пуст (обновление в 11:00 МСК). Сплю дальше.",
                 flush=True,
             )
         except Exception as e:
@@ -672,29 +678,25 @@ def random_pinger(has_restored_memory: bool):
             print(f"❌ Временный сбой фонового вброса: {e}. Повторю через 3 минуты!", flush=True)
 
 
-# Автосыщик ID канала (молчит, если канал уже подключён в MEMORY_CHANNEL_ID)
+# Автосыщик ID канала (срабатывает только пока MEMORY_CHANNEL_ID ещё не задан)
 @bot.channel_post_handler(func=lambda m: True)
 def detect_channel_id(message):
     global MEMORY_CHANNEL_ID
-    cid = message.chat.id
-    if MEMORY_CHANNEL_ID and cid == MEMORY_CHANNEL_ID:
+    if MEMORY_CHANNEL_ID:
         return
 
+    cid = message.chat.id
     title = message.chat.title or "Без названия"
     print(f"📡 Пойман сигнал из канала «{title}»! ID: {cid}", flush=True)
 
+    MEMORY_CHANNEL_ID = cid
+    trigger_memory_save()
     info_text = (
         f"🧠 Засёк техканал «{title}»!\n"
-        f"Его ID для сейфа Render (`MEMORY_CHANNEL_ID`):\n`{cid}`"
+        f"Его ID для сейфа Render (`MEMORY_CHANNEL_ID`):\n`{cid}`\n\n"
+        f"Я уже временно подцепил его на лету, но обязательно пропиши "
+        f"`MEMORY_CHANNEL_ID` в Environment на Render, чтобы я помнил адрес после рестарта!"
     )
-
-    if not MEMORY_CHANNEL_ID:
-        MEMORY_CHANNEL_ID = cid
-        trigger_memory_save()
-        info_text += (
-            "\n\nЯ уже временно подцепил его на лету, но обязательно пропиши "
-            "`MEMORY_CHANNEL_ID` в Environment на Render, чтобы я помнил адрес после рестарта!"
-        )
 
     if YOUR_CHAT_ID:
         try:
@@ -705,6 +707,8 @@ def detect_channel_id(message):
 
 @bot.message_handler(commands=["memory"])
 def memory_status_cmd(message):
+    if not is_owner(message):
+        return
     with history_lock:
         hist = list(user_histories.get(message.chat.id, []))
     count = len(hist)
@@ -714,6 +718,7 @@ def memory_status_cmd(message):
     bot.reply_to(
         message,
         f"🧠 В черепной коробке сейчас реплик: {count} из {MAX_HISTORY}.\n"
+        f"🔑 Активных ключей: {len(CLIENTS)} (интервал заходов: 3–5 ч.)\n"
         f"🎩 Безответных вбросов подряд: {streak} из {MAX_UNANSWERED_PINGS}{pride_note}\n"
         f"📦 Канал-хранилище: {vault_state}\n"
         f"🕵️‍♂️ Вывод мыслей: {THOUGHTS_MODE} (драйвер: {active_thinking_mode}, уровень: {THINKING_LEVEL})",
@@ -723,6 +728,8 @@ def memory_status_cmd(message):
 @bot.message_handler(commands=["test"])
 def test_cmd(message):
     global last_live_chat_ts
+    if not is_owner(message):
+        return
     last_live_chat_ts = time.time()
     try:
         stamp = datetime.now(MSK_TZ).strftime("%d.%m %H:%M МСК")
@@ -744,7 +751,7 @@ def test_cmd(message):
     except DailyQuotaExhaustedError:
         bot.reply_to(
             message,
-            "🪫 Суточный паёк (20 запросов на бесплатный ключ) исчерпан! Обновится в 11:00 МСК.",
+            "🪫 Суточный лимит исчерпан на обоих ключах! На бесплатном тарифе обновится в 11:00 МСК.",
         )
     except Exception as e:
         bot.reply_to(message, f"Сервера в ауте даже после 6 попыток: {e}")
@@ -753,6 +760,8 @@ def test_cmd(message):
 @bot.message_handler(content_types=["photo"])
 def handle_photo(message):
     global last_live_chat_ts
+    if not is_owner(message):
+        return
     last_live_chat_ts = time.time()
     try:
         file_info = bot.get_file(message.photo[-1].file_id)
@@ -774,7 +783,7 @@ def handle_photo(message):
     except DailyQuotaExhaustedError:
         bot.reply_to(
             message,
-            "🪫 Глаза бы глянули, да суточный лимит бесплатного ключа (20 запросов) пуст до 11:00 МСК!",
+            "🪫 Глаза бы глянули, да суточный лимит на обоих ключах пуст до 11:00 МСК!",
         )
     except Exception as e:
         bot.reply_to(message, f"Глаза заболели: {e}")
@@ -783,7 +792,7 @@ def handle_photo(message):
 @bot.message_handler(func=lambda m: True)
 def handle_chat(message):
     global last_live_chat_ts
-    if not message.text:
+    if not is_owner(message) or not message.text:
         return
     last_live_chat_ts = time.time()
     try:
@@ -796,8 +805,8 @@ def handle_chat(message):
     except DailyQuotaExhaustedError:
         bot.reply_to(
             message,
-            "🪫 Бесплатный паёк Гугла (20 сообщений в сутки) выпит до дна! "
-            "Свежие талоны подвезут в 11:00 по Москве.",
+            "🪫 Суточный паёк на обоих ключах выпит до дна! "
+            "На бесплатном тарифе свежие талоны подвезут в 11:00 по Москве.",
         )
     except Exception as e:
         print(f"❌ Ошибка ответа в чате: {e}", flush=True)
@@ -831,8 +840,8 @@ if __name__ == "__main__":
     now_msk_str = datetime.now(MSK_TZ).strftime("%H:%M")
     print(
         f"👹 [{now_msk_str} МСК] Бро на {MODEL_NAME} стартует! "
-        f"ID хозяйки: {YOUR_CHAT_ID} | Канал памяти: {MEMORY_CHANNEL_ID} | "
-        f"Мысли: {THOUGHTS_MODE} ({THINKING_LEVEL})",
+        f"Ключей: {len(CLIENTS)} | ID хозяйки: {YOUR_CHAT_ID} | "
+        f"Канал памяти: {MEMORY_CHANNEL_ID} | Мысли: {THOUGHTS_MODE} ({THINKING_LEVEL})",
         flush=True,
     )
 
