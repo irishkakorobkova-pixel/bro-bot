@@ -789,6 +789,132 @@ def handle_photo(message):
         bot.reply_to(message, f"Глаза заболели: {e}")
 
 
+AUDIO_EXT_MIMES = {
+    ".mp3": "audio/mp3",
+    ".wav": "audio/wav",
+    ".ogg": "audio/ogg",
+    ".oga": "audio/ogg",
+    ".opus": "audio/ogg",
+    ".flac": "audio/flac",
+    ".aac": "audio/aac",
+    ".m4a": "audio/aac",
+    ".aiff": "audio/aiff",
+}
+
+
+def extract_audio_meta(message):
+    """Вытаскивает file_id, размер, MIME-тип и описание для треков, голосовух и аудио-документов."""
+    if message.voice:
+        return (
+            message.voice.file_id,
+            message.voice.file_size or 0,
+            "audio/ogg",
+            "голосовое сообщение",
+            "",
+        )
+
+    if message.audio:
+        a = message.audio
+        label_parts = [p for p in (a.performer, a.title) if p]
+        track_name = " — ".join(label_parts) if label_parts else (a.file_name or "без названия")
+        ext = os.path.splitext((a.file_name or "").lower())[1]
+        mime = AUDIO_EXT_MIMES.get(ext) or (a.mime_type or "audio/mp3").lower()
+        if mime in ("audio/mpeg", "audio/mpga"):
+            mime = "audio/mp3"
+        elif mime in ("audio/mp4", "audio/x-m4a"):
+            mime = "audio/aac"
+        return a.file_id, a.file_size or 0, mime, "аудиофайл", track_name
+
+    if message.document:
+        d = message.document
+        fname = d.file_name or ""
+        ext = os.path.splitext(fname.lower())[1]
+        raw_mime = (d.mime_type or "").lower()
+        if ext in AUDIO_EXT_MIMES or raw_mime.startswith("audio/"):
+            mime = AUDIO_EXT_MIMES.get(ext) or raw_mime or "audio/mp3"
+            if mime in ("audio/mpeg", "audio/mpga"):
+                mime = "audio/mp3"
+            elif mime in ("audio/mp4", "audio/x-m4a"):
+                mime = "audio/aac"
+            return d.file_id, d.file_size or 0, mime, "аудио-документ", (fname or "без названия")
+
+    return None
+
+
+@bot.message_handler(content_types=["audio", "voice", "document"])
+def handle_audio(message):
+    global last_live_chat_ts
+    if not is_owner(message):
+        return
+
+    meta = extract_audio_meta(message)
+    if meta is None:
+        # Если прилетел не звуковой документ (например, PDF или таблица), не молчим партизаном
+        bot.reply_to(
+            message,
+            "Бумажную бюрократию в файлах я пока не препарирую — кидай текстом, картинкой или звуком.",
+        )
+        return
+
+    file_id, file_size, mime_type, kind_label, track_name = meta
+
+    # Стандартный лимит скачивания файлов через Telegram Bot API — 20 МБ
+    if file_size and file_size > 20 * 1024 * 1024:
+        bot.reply_to(
+            message,
+            "Твоя симфония весит больше 20 мегабайт — телеграмовская таможня такую бандуру не пропускает. "
+            "Сожми в приличный MP3!",
+        )
+        return
+
+    last_live_chat_ts = time.time()
+    try:
+        bot.send_chat_action(message.chat.id, "typing")
+        file_info = bot.get_file(file_id)
+
+        # Дополнительная подстраховка MIME по реальному пути файла на сервере Telegram
+        path_ext = os.path.splitext((file_info.file_path or "").lower())[1]
+        if path_ext in AUDIO_EXT_MIMES:
+            mime_type = AUDIO_EXT_MIMES[path_ext]
+
+        downloaded_file = bot.download_file(file_info.file_path)
+
+        if message.caption:
+            prompt_text = message.caption
+        elif kind_label == "голосовое сообщение":
+            prompt_text = "Прослушай моё голосовое сообщение и ответь по сути в своём стиле."
+        else:
+            prompt_text = (
+                f"Прослушай этот трек («{track_name}») целиком — оцени текст, вокал, интонации, бит "
+                f"и выдай свою развёрнутую рецензию в фирменном стиле."
+            )
+
+        title_info = f" «{track_name}»" if track_name else ""
+        context_header = f"[Служебная пометка: Ира прислала {kind_label}{title_info}]\n{prompt_text}"
+
+        audio_part = types.Part.from_bytes(data=downloaded_file, mime_type=mime_type)
+        text_part = types.Part.from_text(text=context_header)
+
+        stamp = datetime.now(MSK_TZ).strftime("%d.%m %H:%M МСК")
+        caption_note = message.caption if message.caption else "(без подписи)"
+        memory_note = f"[{stamp} | Ира скинула {kind_label}{title_info}. Подпись: «{caption_note}»]"
+
+        reply_text, thoughts_text = send_and_record(
+            message.chat.id,
+            [audio_part, text_part],
+            memory_user_text=memory_note,
+        )
+        deliver_bro_message(message.chat.id, reply_text, thoughts_text, reply_to_msg=message)
+    except DailyQuotaExhaustedError:
+        bot.reply_to(
+            message,
+            "🪫 Уши бы послушали, да суточный лимит на обоих ключах пуст до 11:00 МСК!",
+        )
+    except Exception as e:
+        print(f"❌ Ошибка обработки аудио: {e}", flush=True)
+        bot.reply_to(message, f"Барабанные перепонки закоротило: {e}")
+
+
 @bot.message_handler(func=lambda m: True)
 def handle_chat(message):
     global last_live_chat_ts
